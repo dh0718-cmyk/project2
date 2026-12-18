@@ -1,675 +1,441 @@
 # -*- coding: utf-8 -*-
 
-import importlib.util
 import os
-import sys
 
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
-import streamlit as st
-from streamlit import runtime
-from streamlit.web import cli as stcli
+from scipy import stats
 
 
-# 파일 이름에 '가 있어 import 문을 쓸 수 없으므로 경로로 직접 불러옴
-def load_project():
-    folder = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(folder, "project2.py")
+DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
+TARGET = 3300.0
 
-    if not os.path.isfile(path):
-        raise FileNotFoundError("같은 폴더에서 project2.py를 찾을 수 없습니다: " + path)
+INPUTS = ['Si2H6', 'N2O', 'TN2', 'Pressure', 'Power', 'Temp']
 
-    spec = importlib.util.spec_from_file_location('project2_module', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+SETPOINTS = [
+    'chA_AO_mfc2_setpoint_Si2H6',
+    'chA_AO_mfc3_setpoint_N2O',
+    'chA_AO_mfc10_setpoint_TN2',
+    'chA_VIR_APC_Setpoint',
+    'USER RF SET',
+    'chA_VIR_Heater_Temp_Set'
+]
 
-
-pj = load_project()
-
-
-NAMES = {
-    'WaferNo': 'Run',
-    'Start': '공정 시작 시간',
-    'Time': '증착 설정 시간(s)',
-    'Mean': '평균 두께(Å)',
-    'Center25': '중앙 25점 평균(Å)',
-    'Range': '최대−최소(Å)',
-    'U': '불균일도(%)',
-    'Target_error': '목표 대비 편차(Å)',
-    'Abs_error': '목표 절대오차(Å)',
-    'Repeat_count': '반복 수',
-    'Change_from_first': '첫 Run 대비 변화(Å)'
-}
-
-UNITS = {
-    'Si2H6': 'sccm',
-    'N2O': 'sccm',
-    'TN2': 'sccm',
-    'Pressure': 'mTorr',
-    'Power': 'W',
-    'Temp': '°C'
-}
+SENSORS = [
+    'chA_AI_mfc2_flow_Si2H6',
+    'chA_AI_mfc3_flow_N2O',
+    'chA_AI_mfc10_flow_TN2',
+    'chA_AI_Manometer_Pressure',
+    'FORWARD POWER',
+    'chA_VIR_Heater_Temp'
+]
 
 
-@st.cache_data
-def get_data():
-    return pj.load_data()
+# %% 1. 데이터 읽기
+
+def read_data_file(name):
+    for suffix in ['.xlsx', '(2).xlsx']:
+        path = os.path.join(DATA, name + suffix)
+        if os.path.isfile(path):
+            return pd.read_excel(path, engine='openpyxl')
+
+    raise ValueError('data 폴더에서 파일을 찾을 수 없습니다: ' + name + '.xlsx')
 
 
-def show_plot(fig):
-    st.pyplot(fig)
-    plt.close(fig)
+def load_data():
+    raw = read_data_file('pjt2_eqp_paramters')
+    coord = read_data_file('pjt2_coordinate')
+    thickness = read_data_file('pjt2_thickness')
+
+    raw = raw.loc[raw['chA_VIR_Step_Name'] == 'Depo'].copy()
+    if raw.empty:
+        raise ValueError('설비 로그에 Depo 단계가 없습니다.')
+
+    log = pd.DataFrame()
+    log['datetime'] = pd.to_datetime(raw['datetime'])
+
+    number = raw['chA_VIR_Recipe_Name'].str.split('_').str[3]
+    log['WaferNo'] = 'Run#' + number.astype(int).astype(str)
+
+    log['Time'] = pd.to_numeric(raw['chA_Recipe_CurrStep_MaxStepTime'])
+    log['RF_on'] = pd.to_numeric(raw['RF POWER ON/OFF'])
+    log['TMC_pressure'] = pd.to_numeric(raw['TMC_VIR_chA_Pressure'])
+    log['Gauge_pressure'] = pd.to_numeric(raw['chA_AI_Leak_Gauge_Pressure'])
+
+    for name, setpoint_col, sensor_col in zip(INPUTS, SETPOINTS, SENSORS):
+        setting = raw[setpoint_col]
+
+        if name == 'Pressure':
+            # 예: "Auto 2250 0"에서 2250 추출
+            setting = setting.astype(str).str.split().str[1]
+
+        log['rep_' + name] = pd.to_numeric(setting)
+        log['flow_' + name] = pd.to_numeric(raw[sensor_col])
+
+    if log.isna().any().any():
+        raise ValueError('분석에 사용하는 설비 로그에 빈값이 있습니다.')
+
+    log = log.sort_values('datetime').reset_index(drop=True)
+    starts = log.groupby('WaferNo')['datetime'].transform('min')
+    log['elapsed_s'] = (log['datetime'] - starts).dt.total_seconds()
+
+    # 측정점 번호를 기준으로 좌표와 두께 연결
+    coord.columns = coord.columns.str.strip()
+    thickness.columns = thickness.columns.str.strip()
+    thickness = thickness.rename(columns={'No': 'site'})
+
+    waf = coord[['site', 'x', 'y']].merge(
+        thickness, on='site', how='outer', validate='one_to_one'
+    )
+    waf = waf.sort_values('site').reset_index(drop=True)
+
+    if waf.isna().any().any():
+        raise ValueError('좌표와 두께 파일의 측정점 번호 및 빈칸을 확인하세요.')
+
+    # 회귀분석에 사용할 웨이퍼 한 장당 한 행의 표
+    rows = []
+
+    for run, group in log.groupby('WaferNo'):
+        if run not in waf.columns:
+            raise ValueError(run + '의 두께 측정값이 없습니다.')
+
+        values = waf[run]
+        thickness_range = values.max() - values.min()
+
+        row = {
+            'WaferNo': run,
+            'Run_number': int(run.split('#')[1]),
+            'Start': group['datetime'].min(),
+            'Time': group['Time'].mode().iloc[0],
+            'Mean': values.mean(),
+            'Center25': values[waf['site'].between(1, 25)].mean(),
+            'Range': thickness_range,
+            'U': 100 * thickness_range / (values.max() + values.min())
+        }
+
+        # 증착 중 가장 자주 기록된 설정값을 대표값으로 사용
+        for name in INPUTS:
+            row[name] = group['rep_' + name].mode().iloc[0]
+
+        rows.append(row)
+
+    table = pd.DataFrame(rows).sort_values('Run_number').reset_index(drop=True)
+    table['Target_error'] = table['Mean'] - TARGET
+
+    return log, waf, table
 
 
-# %% 1. 공정 결과와 재현성
+# %% 2. 동일 설정에서의 재현성
 
-def process_page(table):
-    st.subheader('Run별 설비 설정과 두께 결과')
+def repeat_table(table):
+    repeated = table.sort_values('Start').copy()
+    groups = repeated.groupby(INPUTS + ['Time'])
 
-    cols = ['WaferNo'] + pj.INPUTS + [
-        'Time', 'Mean', 'Target_error', 'Center25', 'Range', 'U'
-    ]
-    st.dataframe(table[cols].rename(columns=NAMES).round(2), hide_index=True)
-
-    st.subheader('동일 설정에서의 재현성')
-    repeats = pj.repeat_table(table)
-
-    if repeats.empty:
-        st.info('같은 설정과 증착 시간으로 반복한 Run이 없습니다.')
-        return
-
-    cols = [
-        'Start', 'WaferNo', 'Mean', 'U', 'Change_from_first', 'Repeat_count'
-    ] + pj.INPUTS
-    st.dataframe(repeats[cols].rename(columns=NAMES).round(2), hide_index=True)
-
-
-# %% 2. Run별 여섯 센서 시계열
-
-def sensor_page(log, table):
-    left, right = st.columns(2)
-    run = left.selectbox('분석할 Run', table['WaferNo'].tolist())
-    threshold = right.number_input(
-        '설정값 대비 편차 탐색 기준(%)',
-        min_value=0.1, value=3.0, step=0.5
+    repeated['Repeat_count'] = groups['WaferNo'].transform('size')
+    repeated['Change_from_first'] = (
+        repeated['Mean'] - groups['Mean'].transform('first')
     )
 
-    with st.expander('분석 구간 설정'):
-        skip = st.number_input(
-            '유지 구간 집계에서 제외할 시작 시간(초)', 0, 15, 3
-        )
+    return repeated.loc[repeated['Repeat_count'] >= 2].copy()
 
-    wafer = table.loc[table['WaferNo'] == run].iloc[0]
-    st.write(
-        f"{run} · 평균 두께 {wafer['Mean']:.2f} Å · "
-        f"불균일도 {wafer['U']:.3f}%"
-    )
-    st.caption(
-        '파란 실선은 실측값, 주황 점선은 설정값입니다. '
-        '회색은 시작 구간, 빨간 점은 유지 중 편차 기준을 초과한 시점입니다.'
-    )
 
-    fig, axes = plt.subplots(
-        3, 2, figsize=(10, 7.2), sharex=True, constrained_layout=True
-    )
-    traces = {}
-    summaries = []
+# %% 3. 센서 시계열
 
-    for ax, name in zip(axes.flat, pj.INPUTS):
-        trace = pj.sensor_trace(log, run, name, skip)
-        traces[name] = trace
-        summaries.append(pj.sensor_summary(trace, name, threshold))
+def sensor_trace(log, run, name, skip_seconds):
+    trace = log.loc[log['WaferNo'] == run].copy()
+    trace = trace.sort_values('datetime').reset_index(drop=True)
 
-        flag = (trace['Phase'] == '유지') & (trace['Abs_error_pct'] > threshold)
+    stable = (trace['elapsed_s'] >= skip_seconds) & (trace['RF_on'] == 1)
 
-        ax.axvspan(0, skip, color='gray', alpha=0.13)
-        ax.plot(
-            trace['elapsed_s'], trace['Measured'],
-            color='tab:blue', linewidth=1.5, marker='.', markersize=3
-        )
-        ax.plot(
-            trace['elapsed_s'], trace['Setpoint'],
-            color='tab:orange', linestyle='--', linewidth=1.4
-        )
-        ax.scatter(
-            trace.loc[flag, 'elapsed_s'], trace.loc[flag, 'Measured'],
-            color='red', s=18, zorder=4
-        )
-        ax.set_title(name, fontsize=10)
-        ax.set_ylabel(UNITS[name])
-        ax.ticklabel_format(axis='y', style='plain', useOffset=False)
-        ax.grid(alpha=0.2)
+    for parameter in INPUTS:
+        setting = trace['rep_' + parameter]
+        stable = stable & setting.eq(setting.mode().iloc[0])
 
-    axes[2, 0].set_xlabel('Time from Depo start (s)')
-    axes[2, 1].set_xlabel('Time from Depo start (s)')
-    show_plot(fig)
+    trace['Phase'] = '전환 / RF OFF'
+    trace.loc[trace['elapsed_s'] < skip_seconds, 'Phase'] = '시작'
+    trace.loc[stable, 'Phase'] = '유지'
 
-    with st.expander('센서별 편차와 실측 범위'):
-        st.dataframe(pd.DataFrame(summaries).round(3), hide_index=True)
-        st.caption(
-            '최장 연속 초과는 기준을 연달아 벗어난 측정 횟수입니다. '
-            '유지 구간은 RF가 켜져 있고 대표 설정값이 유지된 시점입니다.'
-        )
-        temperature = traces['Temp']['Measured']
-        st.write(
-            f"히터 센서 · 시작 {temperature.iloc[0]:.1f} °C → "
-            f"종료 {temperature.iloc[-1]:.1f} °C "
-            f"({temperature.iloc[-1] - temperature.iloc[0]:+.1f} °C)"
-        )
+    trace['Setpoint'] = trace['rep_' + name]
+    trace['Measured'] = trace['flow_' + name]
+    trace['Bias'] = trace['Measured'] - trace['Setpoint']
 
-    with st.expander('압력 채널 교차 확인'):
-        pressure = traces['Pressure'].set_index('elapsed_s')
-        chart = pressure[
-            ['Setpoint', 'Measured', 'TMC_pressure', 'Gauge_pressure']
-        ].copy()
-        chart.columns = ['설정 압력', 'Manometer', 'TMC', 'Leak gauge']
-        st.line_chart(chart)
+    denominator = trace['Setpoint'].abs().replace(0, np.nan)
+    trace['Abs_error_pct'] = 100 * trace['Bias'].abs() / denominator
 
-    with st.expander('다른 Run과 이상 후보 비교'):
-        name = st.selectbox('비교할 센서', pj.INPUTS, index=3)
-        rank = pj.sensor_ranking(log, table, name, threshold, skip)
+    return trace
 
-        if rank.empty:
-            st.info('현재 설정에서 집계할 유지 구간이 없습니다.')
+
+def sensor_summary(trace, name, threshold):
+    stable = trace.loc[trace['Phase'] == '유지']
+    flag = (trace['Phase'] == '유지') & (trace['Abs_error_pct'] > threshold)
+
+    gaps = trace['elapsed_s'].diff()
+    normal_gap = gaps[gaps > 0].median()
+    current = 0
+    longest = 0
+
+    for i in range(len(trace)):
+        # 시간 간격이 크게 벌어지면 새 연속 구간으로 집계
+        if gaps.iloc[i] > 1.5 * normal_gap:
+            current = 0
+
+        if flag.iloc[i]:
+            current += 1
+            longest = max(longest, current)
         else:
-            st.dataframe(rank.rename(columns=NAMES).round(3), hide_index=True)
+            current = 0
+
+    return {
+        '센서': name,
+        '유지 중 측정 횟수': len(stable),
+        '기준 초과 횟수': int(flag.sum()),
+        '최장 연속 초과 횟수': longest,
+        '유지 중 평균 편차': stable['Bias'].mean(),
+        '유지 중 실측 표준편차': stable['Measured'].std(),
+        '유지 중 실측 최소': stable['Measured'].min(),
+        '유지 중 실측 최대': stable['Measured'].max()
+    }
 
 
-# %% 3. 웨이퍼 히트맵
+def sensor_ranking(log, table, name, threshold, skip_seconds):
+    rows = []
 
-def map_page(waf, table):
-    runs = table['WaferNo'].tolist()
-    defaults = [run for run in ['Run#1', 'Run#6', 'Run#7', 'Run#8'] if run in runs]
-    selected = st.multiselect('비교할 웨이퍼', runs, default=defaults)
+    for run in table['WaferNo']:
+        trace = sensor_trace(log, run, name, skip_seconds)
+        row = sensor_summary(trace, name, threshold)
 
-    if not selected:
-        st.info('비교할 웨이퍼를 선택하세요.')
-        return
+        if row['유지 중 측정 횟수'] > 0:
+            row['WaferNo'] = run
+            rows.append(row)
 
-    for start in range(0, len(selected), 4):
-        columns = st.columns(4)
+    if not rows:
+        return pd.DataFrame()
 
-        for column, run in zip(columns, selected[start:start + 4]):
-            fig = pj.heatmap_chart(waf, run, runs)
-            column.pyplot(fig)
-            plt.close(fig)
+    rank = pd.DataFrame(rows).drop(columns='센서')
+    rank = rank.merge(table[['WaferNo', 'Mean', 'U']], on='WaferNo')
+    columns = ['WaferNo'] + [col for col in rank.columns if col != 'WaferNo']
 
-    cols = ['WaferNo', 'Mean', 'Center25', 'Range', 'U']
-    summary = table.loc[table['WaferNo'].isin(selected), cols]
-    st.dataframe(summary.rename(columns=NAMES).round(2), hide_index=True)
+    return rank[columns].sort_values(
+        ['최장 연속 초과 횟수', '유지 중 실측 표준편차'],
+        ascending=False
+    ).reset_index(drop=True)
 
 
-# %% 4. 웨이퍼별 두께 분포
+# %% 4. 웨이퍼 히트맵과 두께 박스플롯
 
-def thickness_page(waf, table):
-    runs = table['WaferNo'].tolist()
+def heatmap_chart(waf, run, runs):
+    low = waf[runs].min().min()
+    high = waf[runs].max().max()
 
-    if 'Prerun1' in waf.columns:
-        if st.checkbox('Prerun1 함께 표시', value=True):
-            runs.append('Prerun1')
+    if low == high:
+        low -= 1
+        high += 1
 
-    left, right = st.columns(2)
-    target = left.number_input(
-        '목표 두께(Å)', min_value=0.1, value=pj.TARGET,
-        key='boxplot_target'
+    fig, ax = plt.subplots(figsize=(3.5, 3.2))
+
+    image = ax.tricontourf(
+        waf['x'], waf['y'], waf[run],
+        levels=np.linspace(low, high, 31),
+        cmap='coolwarm'
     )
-    percent = right.number_input(
-        '측정점 비교 범위(±%)', min_value=0.01, max_value=99.99,
-        value=10.0, step=0.5, key='boxplot_percent'
-    )
 
-    width = target * percent / 100
-    lower = target - width
-    upper = target + width
-
-    show_plot(pj.thickness_boxplot(waf, runs, target, lower, upper))
-    st.caption(
-        '박스 하나는 웨이퍼 한 장의 위치별 두께 분포입니다. '
-        '주황색은 가정한 비교 범위를 벗어난 측정점이 있는 웨이퍼입니다.'
-    )
-
-    with st.expander('Run별 범위 밖 측정점 확인'):
-        rows = []
-
-        for run in runs:
-            values = waf[run]
-            rows.append({
-                'Run': run,
-                '평균 두께(Å)': values.mean(),
-                '최소 두께(Å)': values.min(),
-                '최대 두께(Å)': values.max(),
-                '하한 미만 점 수': int((values < lower).sum()),
-                '상한 초과 점 수': int((values > upper).sum())
-            })
-
-        st.dataframe(pd.DataFrame(rows).round(2), hide_index=True)
-
-
-# %% 5. 상관계수와 OLS
-
-def correlation_chart(table):
-    cols = pj.INPUTS + ['Mean', 'U']
-    corr = table[cols].corr()
-
-    fig, ax = plt.subplots(figsize=(7, 5.3))
-    image = ax.imshow(corr, cmap='coolwarm', vmin=-1, vmax=1)
-
-    ax.set_xticks(range(len(cols)))
-    ax.set_yticks(range(len(cols)))
-    ax.set_xticklabels(cols, rotation=40, ha='right')
-    ax.set_yticklabels(cols)
-
-    for i in range(len(cols)):
-        for j in range(len(cols)):
-            value = corr.iloc[i, j]
-            color = 'white' if abs(value) > 0.65 else 'black'
-            ax.text(
-                j, i, f'{value:.2f}',
-                ha='center', va='center', fontsize=8, color=color
-            )
-
-    fig.colorbar(image, ax=ax, label='Pearson r', shrink=0.85)
+    ax.scatter(waf['x'], waf['y'], color='black', s=3, alpha=0.5)
+    ax.set_aspect('equal')
+    ax.set_title(f"{run} / {waf[run].mean():.1f} Å", fontsize=10)
+    ax.set_xlabel('X (mm)')
+    ax.set_ylabel('Y (mm)')
+    ax.tick_params(labelsize=7)
+    fig.colorbar(image, ax=ax, shrink=0.75)
     fig.tight_layout()
+
     return fig
 
 
-def model_page(table):
-    st.subheader('레시피와 계측 결과의 상관계수')
-    show_plot(correlation_chart(table))
-    st.caption('Mean은 웨이퍼 평균 두께, U는 불균일도입니다.')
+def thickness_boxplot(waf, runs, target, lower, upper):
+    fig, ax = plt.subplots(figsize=(11, 4.8))
 
-    st.subheader('OLS 회귀분석')
-    label = st.radio('예측 항목', ['평균 두께', '불균일도'], horizontal=True)
-    output = 'Mean' if label == '평균 두께' else 'U'
-    unit = 'Å' if output == 'Mean' else '%p'
-
-    model = pj.fit_model(table, output)
-
-    left, right = st.columns(2)
-    left.metric('학습 R²', f"{model['r2']:.3f}")
-    right.metric('한 Run 제외 검증 RMSE', f"{model['loo_rmse']:.2f} {unit}")
-
-    st.subheader('입력 변수별 예측 변화량')
-    st.dataframe(model['effects'].round(3), hide_index=True)
-
-    # 원래 설비 설정값 단위로 회귀식 표시
-    slopes = model['coef'][1:] / model['scale']
-    intercept = model['coef'][0] - sum(slopes * model['center'])
-
-    equation = f'{output} = {intercept:.4f}'
-    for name, slope in zip(pj.INPUTS, slopes):
-        equation += f' {slope:+.5f} × {name}'
-    st.code(equation, language='text')
-
-    st.subheader('실측값과 한 Run 제외 예측값')
-    details = model['details']
-    positions = list(range(len(details)))
-
-    fig, ax = plt.subplots(figsize=(9, 3.2))
-    ax.plot(positions, details['Actual'], 'o-', label='Measured', markersize=4)
-    ax.plot(
-        positions, details['LOO_predicted'], 's--',
-        label='Leave-one-run-out prediction', markersize=4
+    data = [waf[run].to_numpy() for run in runs]
+    plot = ax.boxplot(
+        data,
+        widths=0.55,
+        patch_artist=True,
+        medianprops={'color': '#374151', 'linewidth': 1.4}
     )
-    ax.set_xticks(positions)
-    ax.set_xticklabels(details['WaferNo'], rotation=45, ha='right', fontsize=8)
-    ax.set_ylabel('Mean thickness (Å)' if output == 'Mean' else 'U (%)')
-    ax.grid(alpha=0.2)
-    ax.legend(fontsize=8)
+
+    for box, values in zip(plot['boxes'], data):
+        outside = (values < lower) | (values > upper)
+        box.set_facecolor('#F59E0B' if outside.any() else '#FDE047')
+
+    ax.axhline(upper, color='tab:red', linewidth=1.2,
+               label=f'Upper {upper:,.1f} Å')
+    ax.axhline(target, color='#4B5563', linestyle='--', linewidth=1.2,
+               label=f'Target {target:,.1f} Å')
+    ax.axhline(lower, color='tab:blue', linewidth=1.2,
+               label=f'Lower {lower:,.1f} Å')
+
+    ax.set_xticks(range(1, len(runs) + 1))
+    ax.set_xticklabels(runs, rotation=45, ha='right', fontsize=8)
+    ax.set_xlabel('Wafer ID')
+    ax.set_ylabel('Thickness (Å)')
+    ax.grid(axis='y', alpha=0.2)
+    ax.legend(loc='upper left', bbox_to_anchor=(0, 1.13), ncol=3, fontsize=8)
     fig.tight_layout()
-    show_plot(fig)
+
+    return fig
+
+
+# %% 5. OLS 회귀분석
+
+def fit_model(table, output):
+    if table['Time'].nunique() != 1:
+        raise ValueError('증착 시간이 여러 수준입니다. Time을 회귀 입력에 포함해야 합니다.')
+
+    x = table[INPUTS].to_numpy(dtype=float)
+    y = table[output].to_numpy(dtype=float)
+
+    low = x.min(axis=0)
+    high = x.max(axis=0)
+    center = (low + high) / 2
+    scale = (high - low) / 2
+
+    if (scale == 0).any():
+        raise ValueError('실험에서 값이 변하지 않은 입력 변수가 있습니다.')
+
+    z = (x - center) / scale
+    design = np.column_stack([np.ones(len(y)), z])
+
+    if len(y) <= design.shape[1]:
+        raise ValueError('회귀 입력 수에 비해 웨이퍼 수가 부족합니다.')
+
+    if np.linalg.matrix_rank(design) < design.shape[1]:
+        raise ValueError('현재 실험 조합으로 변수별 효과를 분리할 수 없습니다.')
+
+    coef = np.linalg.lstsq(design, y, rcond=None)[0]
+    fitted = design @ coef
+    ss_error = np.sum((y - fitted) ** 2)
+    ss_total = np.sum((y - y.mean()) ** 2)
+    dof = len(y) - design.shape[1]
+
+    # 웨이퍼 한 장씩 빼고 학습한 뒤 제외했던 웨이퍼를 예측
+    loo = []
+
+    for i in range(len(y)):
+        keep = np.arange(len(y)) != i
+        train = design[keep]
+
+        if np.linalg.matrix_rank(train) < train.shape[1]:
+            raise ValueError('한 Run 제외 검증에서 회귀계수를 구할 수 없습니다.')
+
+        beta = np.linalg.lstsq(train, y[keep], rcond=None)[0]
+        loo.append(design[i] @ beta)
+
+    loo = np.array(loo)
+
+    return {
+        'center': center,
+        'scale': scale,
+        'coef': coef,
+        'r2': 1 - ss_error / ss_total if ss_total > 0 else np.nan,
+        'loo_rmse': np.sqrt(np.mean((y - loo) ** 2)),
+        'sigma': np.sqrt(ss_error / dof),
+        'dof': dof,
+        'inverse': np.linalg.pinv(design.T @ design),
+        'details': pd.DataFrame({
+            'WaferNo': table['WaferNo'],
+            'Actual': y,
+            'LOO_predicted': loo
+        }),
+        'effects': pd.DataFrame({
+            '변수': INPUTS,
+            '실험 최솟값': low,
+            '실험 최댓값': high,
+            '최소→최대 예측 변화량': 2 * coef[1:]
+        })
+    }
+
+
+def predict_model(model, candidates):
+    x = candidates[INPUTS].to_numpy(dtype=float)
+    z = (x - model['center']) / model['scale']
+    design = np.column_stack([np.ones(len(x)), z])
+
+    predicted = design @ model['coef']
+    leverage = np.sum((design @ model['inverse']) * design, axis=1)
+    t_value = stats.t.ppf(0.975, model['dof'])
+    margin = t_value * model['sigma'] * np.sqrt(1 + leverage)
+
+    return predicted, predicted - margin, predicted + margin
 
 
 # %% 6. 레시피 후보 탐색
 
-def recipe_page(table):
-    run = st.selectbox('기준 Run', table['WaferNo'].tolist())
-    base = table.set_index('WaferNo').loc[run]
+def recipe_grid(table, base, first, second, target, tolerance, u_limit):
+    levels_first = np.linspace(table[first].min(), table[first].max(), 21)
+    levels_second = np.linspace(table[second].min(), table[second].max(), 21)
+    rows = []
 
-    left, right = st.columns(2)
-    first = left.selectbox('조정 변수 1', pj.INPUTS)
-    others = [name for name in pj.INPUTS if name != first]
-    default = others.index('Power') if 'Power' in others else 0
-    second = right.selectbox('조정 변수 2', others, index=default)
+    for first_value in levels_first:
+        for second_value in levels_second:
+            row = base[INPUTS].to_dict()
+            row[first] = first_value
+            row[second] = second_value
+            rows.append(row)
 
-    st.write(
-        f"기준 실측값 · 평균 두께 {base['Mean']:.2f} Å · "
-        f"불균일도 {base['U']:.3f}%"
+    candidates = pd.DataFrame(rows)
+
+    for output in ['Mean', 'U']:
+        model = fit_model(table, output)
+        predicted, low, high = predict_model(model, candidates)
+        candidates[output] = predicted
+        candidates[output + '_low95'] = low
+        candidates[output + '_high95'] = high
+
+    candidates['Abs_error'] = (candidates['Mean'] - target).abs()
+    keep = (
+        (candidates['Abs_error'] <= tolerance)
+        & candidates['U'].between(0, u_limit)
     )
+    result = candidates.loc[keep].copy()
 
-    a, b, c = st.columns(3)
-    target = a.number_input('목표 두께(Å)', value=pj.TARGET)
-    tolerance = b.number_input(
-        '후보 탐색 허용 오차(±Å)', min_value=0.0, value=30.0
-    )
-    limit = c.number_input(
-        '최대 불균일도(%)', min_value=0.0,
-        value=float(base['U']), format='%.3f', key='limit_' + run
-    )
-
-    observed = table.copy()
-    observed['Abs_error'] = (observed['Mean'] - target).abs()
-    keep = (observed['Abs_error'] <= tolerance) & (observed['U'] <= limit)
-
-    cols = ['WaferNo'] + pj.INPUTS + ['Mean', 'U', 'Abs_error']
-    passed = observed.loc[keep, cols].sort_values(['U', 'Abs_error'])
-
-    with st.expander(f'같은 목표를 만족한 기존 실측 Run · {len(passed)}개'):
-        if passed.empty:
-            st.write('두께와 불균일도 조건을 함께 만족한 실측 Run이 없습니다.')
-        else:
-            st.dataframe(passed.rename(columns=NAMES).round(3), hide_index=True)
-
-    st.subheader('OLS 예측 후보')
-    result = pj.recipe_grid(table, base, first, second, target, tolerance, limit)
-
-    if result.empty:
-        st.info('현재 탐색 조건을 만족하는 예측 조합이 없습니다.')
-        return
-
-    st.write(f'441개 조합 중 {len(result)}개 통과 · 불균일도 순 상위 10개')
-
-    cols = ['조건 이력'] + pj.INPUTS + [
-        'Mean', 'Abs_error', 'U',
-        'Mean_low95', 'Mean_high95', 'U_low95', 'U_high95'
-    ]
-    display = result[cols].rename(columns={
-        'Mean': '예측 두께(Å)',
-        'Abs_error': '목표 절대오차(Å)',
-        'U': '예측 불균일도(%)',
-        'Mean_low95': '두께 예측 하한(Å)',
-        'Mean_high95': '두께 예측 상한(Å)',
-        'U_low95': '불균일도 예측 하한(%)',
-        'U_high95': '불균일도 예측 상한(%)'
-    })
-    st.dataframe(display.head(10).round(3), hide_index=True)
-    top = result.head(10).reset_index(drop=True)
-
-    selected = st.selectbox(
-        'Cpk 화면으로 가져갈 후보',
-        list(top.index),
-        format_func=lambda i: (
-            f"{i + 1}번 · {first} {top.loc[i, first]:.3f} · "
-            f"{second} {top.loc[i, second]:.3f} · "
-            f"예측 두께 {top.loc[i, 'Mean']:.2f} Å"
-        )
-    )
-
-    if st.button('선택한 후보를 Cpk 화면에 저장'):
-        candidate = top.loc[selected]
-        model = pj.fit_model(table, 'Mean')
-
-        st.session_state['cpk_candidate'] = {
-            'name': f"후보 {selected + 1} · 기준 {run}",
-            'settings': candidate[pj.INPUTS].to_dict(),
-            'time': float(base['Time']),
-            'target': float(target),
-            'mean': float(candidate['Mean']),
-            'uniformity': float(candidate['U']),
-            'sigma': float(model['sigma'])
-        }
-
-        st.success('저장했습니다. 왼쪽 메뉴에서 7번 평균 두께 Cpk를 여세요.')
-    st.caption(
-        '선택한 두 변수만 바꾸고 나머지는 기준 Run의 설정으로 고정합니다. '
-        '상·하한은 다음 웨이퍼 한 장에 대한 모델 기반 95% 예측구간입니다.'
-    )
-
-
-# %% 7. 기존 반복 레시피와 새 레시피의 Cpk
-
-def cpk_page(table):
-    source = st.radio(
-        '계산할 데이터',
-        ['기존 반복 레시피', 'OLS 후보 시뮬레이션', '새 레시피의 확인 실험'],
-        horizontal=True
-    )
-
-    candidate = st.session_state.get('cpk_candidate')
-    simulation = source == 'OLS 후보 시뮬레이션'
-    default_target = float(pj.TARGET)
-    experiments = []
-
-    if source == '기존 반복 레시피':
-        repeats = pj.repeat_table(table)
-        eligible = repeats.loc[repeats['Repeat_count'] >= 3]
-
-        if eligible.empty:
-            st.info('같은 설정과 증착 시간으로 3장 이상 반복한 그룹이 없습니다.')
-            return
-
-        for _, group in eligible.groupby(pj.INPUTS + ['Time'], sort=False):
-            group = group.sort_values('Start').reset_index(drop=True)
-            experiments.append((' · '.join(group['WaferNo']), group))
-
-    else:
-        if candidate is not None:
-            default_target = candidate['target']
-
-            st.write(
-                f"{candidate['name']} · 예측 두께 {candidate['mean']:.2f} Å · "
-                f"예측 불균일도 {candidate['uniformity']:.3f}%"
-            )
-
-            settings = candidate['settings'].copy()
-            settings['증착 시간(s)'] = candidate['time']
-            st.dataframe(pd.DataFrame([settings]).round(3), hide_index=True)
-
-        if simulation:
-            if candidate is None:
-                st.info('6번 레시피 후보 탐색에서 후보를 하나 저장하세요.')
-                return
-
-            sigma = st.number_input(
-                '가정한 웨이퍼 간 표준편차 σ (Å)',
-                min_value=0.001,
-                value=max(0.001, candidate['sigma']),
-                step=1.0,
-                format='%.3f',
-                key='candidate_sigma'
-            )
-            st.caption(
-                '기본 σ는 기존 두께 회귀모델의 잔차 표준편차입니다. '
-                '새 레시피의 반복 변동을 가정하여 계산하는 값입니다.'
-            )
-
-        else:
-            default_name = candidate['name'] if candidate is not None else ''
-            recipe_name = st.text_input('확인 실험 레시피 이름', value=default_name)
-            thickness_text = st.text_area(
-                '웨이퍼별 실측 평균 두께(Å)',
-                placeholder='같은 레시피로 증착한 웨이퍼의 평균 두께를 공정 순서대로 한 줄에 하나씩 입력하세요.',
-                height=140
-            )
-
-            lines = [
-                line.strip() for line in thickness_text.splitlines()
-                if line.strip()
-            ]
-
-            if len(lines) < 3:
-                st.info('같은 후보의 실측 평균 두께를 3개 이상 입력하세요.')
-                return
-
-            try:
-                thickness = [float(line.replace(',', '')) for line in lines]
-            except ValueError:
-                st.error('한 줄에 두께 숫자 하나만 입력하세요. 예: 3298.52')
-                return
-
-            group = pd.DataFrame({
-                'Start': range(len(thickness)),
-                'WaferNo': [f'Wafer {i + 1}' for i in range(len(thickness))],
-                'Mean': thickness
-            })
-            experiments.append((recipe_name.strip() or '새 레시피 확인 실험', group))
-
-    mode = st.radio(
-        '규격 설정 방법',
-        ['목표 대비 ±%로 설정', 'LSL·USL 직접 입력'],
-        horizontal=True
-    )
-
-    left, right = st.columns(2)
-
-    if mode == '목표 대비 ±%로 설정':
-        target = left.number_input(
-            '목표 두께(Å)', min_value=0.1, value=default_target
-        )
-        percent = right.number_input(
-            '허용 범위(±%)', min_value=0.01, max_value=99.99,
-            value=3.0, step=0.1, format='%.2f'
-        )
-        width = target * percent / 100
-        lsl = target - width
-        usl = target + width
-        st.caption('입력한 허용률을 적용한 가정 규격입니다.')
-
-    else:
-        target = default_target
-        low_text = left.text_input('하한 규격 LSL (Å)')
-        high_text = right.text_input('상한 규격 USL (Å)')
-
-        if not low_text.strip() or not high_text.strip():
-            st.info('LSL과 USL을 모두 입력하세요.')
-            return
-
-        try:
-            lsl = float(low_text.replace(',', ''))
-            usl = float(high_text.replace(',', ''))
-        except ValueError:
-            st.error('LSL과 USL에는 숫자를 입력하세요.')
-            return
-
-    if not float('-inf') < lsl < usl < float('inf'):
-        st.error('유한한 숫자를 입력하고 LSL < USL인지 확인하세요.')
-        return
-
-    if simulation:
-        mean = candidate['mean']
-        cpu = (usl - mean) / (3 * sigma)
-        cpl = (mean - lsl) / (3 * sigma)
-
-        a, b, c = st.columns(3)
-        a.metric('LSL', f'{lsl:,.2f} Å')
-        b.metric('USL', f'{usl:,.2f} Å')
-        c.metric('가정 기반 Cpk', f'{min(cpu, cpl):.3f}')
-
-        fig, ax = plt.subplots(figsize=(9, 2.4))
-        ax.axvspan(lsl, usl, color='seagreen', alpha=0.08)
-        ax.axvline(lsl, color='tab:blue', linestyle='--', label='LSL')
-        ax.axvline(usl, color='tab:red', linestyle='--', label='USL')
-        ax.axvline(target, color='gray', linestyle=':', label='Target')
-        ax.errorbar(
-            mean, 0, xerr=3 * sigma, fmt='o',
-            color='black', capsize=5, label='Predicted mean ± 3 assumed sigma'
-        )
-        ax.set_xlabel('Wafer mean thickness (Å)')
-        ax.set_yticks([])
-        ax.legend(fontsize=8)
-        fig.tight_layout()
-        show_plot(fig)
-        return
-
-    for title, group in experiments:
-        st.subheader(title)
-
-        try:
-            result = pj.capability(group, lsl, usl)
-        except ValueError as error:
-            st.info(str(error))
-            continue
-
-        a, b, c = st.columns(3)
-        a.metric('LSL', f'{lsl:,.2f} Å')
-        b.metric('USL', f'{usl:,.2f} Å')
-        c.metric('실측 기반 Cpk 추정값', f"{result['Cpk']:.3f}")
-
-        fig, ax = plt.subplots(figsize=(9, 3.6))
-        x = group.index
-        y = group['Mean']
-        outside = (y < lsl) | (y > usl)
-
-        ax.axhspan(lsl, usl, color='seagreen', alpha=0.07)
-        ax.axhline(lsl, color='tab:blue', linestyle='--',
-                   label=f'LSL {lsl:,.1f} Å')
-        ax.axhline(usl, color='tab:red', linestyle='--',
-                   label=f'USL {usl:,.1f} Å')
-        ax.axhline(target, color='gray', linestyle=':',
-                   label=f'Target {target:,.1f} Å')
-        ax.plot(x, y, 'ko-', linewidth=1.5, label='Measured wafer mean')
-
-        if outside.any():
-            ax.scatter(
-                x[outside], y[outside], color='red',
-                s=55, zorder=5, label='Outside specification'
-            )
-
-        ax.set_xticks(list(x))
-        ax.set_xticklabels(group['WaferNo'], rotation=30, ha='right')
-        ax.set_xlabel('Process order')
-        ax.set_ylabel('Mean thickness (Å)')
-        ax.ticklabel_format(axis='y', style='plain', useOffset=False)
-        ax.grid(axis='y', alpha=0.2)
-        ax.legend(fontsize=8)
-        fig.tight_layout()
-        show_plot(fig)
-
-        st.caption(
-            f"웨이퍼 {result['n']}장 · 실측 평균 {result['mean']:,.2f} Å · "
-            f"추정 σ {result['sigma']:.2f} Å · 규격 밖 {int(outside.sum())}장"
-        )
-
-    st.caption('실측 σ는 공정 순서에 따른 평균 이동범위 ÷ 1.128로 추정합니다.')
-
-
-# %% 메인 화면과 Spyder 실행
-
-def main():
-    st.set_page_config(page_title='PECVD 공정 분석', layout='wide')
-
-    if st.sidebar.button('엑셀 다시 읽기'):
-        get_data.clear()
-
-    menus = [
-        '1. 데이터 분석',
-        '2. 시계열 자료',
-        '3. 웨이퍼 히트맵',
-        '4. 웨이퍼별 두께 분포',
-        '5. OLS와 상관계수',
-        '6. 레시피 후보 탐색',
-        '7. 평균 두께 Cpk'
+    tested = set(table[INPUTS].round(6).itertuples(index=False, name=None))
+    result['조건 이력'] = [
+        '실험한 조합' if row in tested else '새 조합'
+        for row in result[INPUTS].round(6).itertuples(index=False, name=None)
     ]
 
-    menu = st.sidebar.radio('PECVD 공정 분석', menus)
-    st.header(menu)
-
-    try:
-        log, waf, table = get_data()
-
-        if menu == menus[0]:
-            process_page(table)
-        elif menu == menus[1]:
-            sensor_page(log, table)
-        elif menu == menus[2]:
-            map_page(waf, table)
-        elif menu == menus[3]:
-            thickness_page(waf, table)
-        elif menu == menus[4]:
-            model_page(table)
-        elif menu == menus[5]:
-            recipe_page(table)
-        else:
-            cpk_page(table)
-
-    except (ValueError, KeyError, FileNotFoundError) as error:
-        st.error(str(error))
+    return result.sort_values(['U', 'Abs_error']).reset_index(drop=True)
 
 
-if __name__ == '__main__':
-    if runtime.exists():
-        main()
-    else:
-        sys.argv = ['streamlit', 'run', os.path.abspath(__file__)]
-        sys.exit(stcli.main())
+# %% 7. 웨이퍼 평균 두께 Cpk
+
+def capability(data, lsl, usl):
+    if not np.isfinite([lsl, usl]).all() or lsl >= usl:
+        raise ValueError('유한한 숫자를 입력하고 LSL < USL인지 확인하세요.')
+
+    y = data.sort_values('Start')['Mean']
+
+    if len(y) < 3:
+        raise ValueError('같은 조건의 실측 웨이퍼 평균 두께를 3개 이상 입력하세요.')
+
+    if not np.isfinite(y).all() or (y <= 0).any():
+        raise ValueError('평균 두께는 0보다 큰 유한한 숫자여야 합니다.')
+
+    moving_range = y.diff().abs().dropna()
+    sigma = moving_range.mean() / 1.128
+
+    if not np.isfinite(sigma) or sigma <= 0:
+        raise ValueError('이동범위에서 유효한 표준편차를 추정할 수 없습니다.')
+
+    mean = y.mean()
+    cpu = (usl - mean) / (3 * sigma)
+    cpl = (mean - lsl) / (3 * sigma)
+
+    return {
+        'n': len(y),
+        'mean': mean,
+        'sigma': sigma,
+        'Cpu': cpu,
+        'Cpl': cpl,
+        'Cpk': min(cpu, cpl)
+    }
