@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 
 import os
+import platform
 import sys
 
+import matplotlib.font_manager as fm
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
