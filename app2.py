@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 
-import importlib.util
 import os
 import sys
 
@@ -11,21 +10,7 @@ from streamlit import runtime
 from streamlit.web import cli as stcli
 
 
-# 파일 이름에 '가 있어 import 문을 쓸 수 없으므로 경로로 직접 불러옴
-def load_project():
-    folder = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(folder, "project2.py")
-
-    if not os.path.isfile(path):
-        raise FileNotFoundError("같은 폴더에서 project2.py를 찾을 수 없습니다: " + path)
-
-    spec = importlib.util.spec_from_file_location('project2_module', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-pj = load_project()
+import project2 as pj
 
 
 NAMES = {
